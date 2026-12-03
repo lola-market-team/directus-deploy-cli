@@ -112,6 +112,7 @@ export async function run(input: RunInput): Promise<RunReport> {
         relationsByCollection: snapshot.relationsByCollection,
         client: input.client,
         opts: input.opts,
+        sqlRunnerToken: input.sqlRunnerToken,
       })),
     );
   }

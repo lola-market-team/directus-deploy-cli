@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, extname } from "node:path";
 import { splitSql } from "../sql.js";
+import { execSql, noSqlEndpointReason } from "../sql-endpoint.js";
 // Migration reconciler with a content-hash tracker table.
 //
 // Tracker shape:
@@ -22,8 +23,8 @@ import { splitSql } from "../sql.js";
 // via some prior mechanism needs a one-shot import that inserts each file's
 // (name, hash) WITHOUT running the SQL. Prevents duplicate application.
 //
-// Uses Directus's /raw-query/execute endpoint. A missing endpoint yields a
-// clean skip rather than N confusing errors.
+// Every statement goes through execSql(): sql-runner when a token is set,
+// else the old /raw-query/execute. No usable endpoint = a failed result.
 const TRACKER_TABLE = "_directus_deploy_migrations";
 const CREATE_TRACKER = `
   CREATE TABLE IF NOT EXISTS ${TRACKER_TABLE} (
@@ -32,16 +33,18 @@ const CREATE_TRACKER = `
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 `;
-async function rawQuery(client, sql) {
+// One statement through sql-runner when a token is set, else raw-query.
+// Returns null when the endpoint is not installed (404).
+async function rawQuery(client, sql, sqlRunnerToken) {
     try {
-        const r = (await client.postRaw("/raw-query/execute", { query: sql }));
+        const r = (await execSql(client, sql, sqlRunnerToken));
         if (r === null || typeof r !== "object")
             return null;
         return r;
     }
     catch (e) {
         const msg = e.message;
-        if (msg.includes(" 404 "))
+        if (msg.includes(" 404 ") || msg.startsWith("404 "))
             return null;
         throw e;
     }
@@ -138,12 +141,12 @@ export function normalizeSqlForHash(raw) {
         // literals (which are preserved intact above).
         .join(" ");
 }
-async function ensureTracker(client) {
-    const r = await rawQuery(client, CREATE_TRACKER);
+async function ensureTracker(client, token) {
+    const r = await rawQuery(client, CREATE_TRACKER, token);
     return !!r?.success && !!r?.results?.[0]?.success;
 }
-async function fetchTracker(client) {
-    const r = await rawQuery(client, `SELECT filename, sha256 FROM ${TRACKER_TABLE}`);
+async function fetchTracker(client, token) {
+    const r = await rawQuery(client, `SELECT filename, sha256 FROM ${TRACKER_TABLE}`, token);
     if (r === null)
         return null;
     if (!r.success)
@@ -163,8 +166,8 @@ async function fetchTracker(client) {
 function sqlLiteral(s) {
     return `'${s.replace(/'/g, "''")}'`;
 }
-async function insertTrackerRow(client, filename, hash) {
-    const r = await rawQuery(client, `INSERT INTO ${TRACKER_TABLE} (filename, sha256) VALUES (${sqlLiteral(filename)}, ${sqlLiteral(hash)}) ON CONFLICT (filename) DO NOTHING`);
+async function insertTrackerRow(client, filename, hash, token) {
+    const r = await rawQuery(client, `INSERT INTO ${TRACKER_TABLE} (filename, sha256) VALUES (${sqlLiteral(filename)}, ${sqlLiteral(hash)}) ON CONFLICT (filename) DO NOTHING`, token);
     const inner = r?.results?.[0];
     if (!r?.success || !inner?.success) {
         return { ok: false, reason: inner?.error ?? "tracker insert failed" };
@@ -220,13 +223,28 @@ async function readAllMigrations(input) {
 }
 export async function reconcileMigrations(input) {
     const results = [];
-    const probe = await rawQuery(input.client, "SELECT 1 AS ok");
-    if (probe === null) {
+    // Probe the SQL endpoint. A target we cannot run SQL on FAILS: reporting
+    // "skipped" here let a deploy finish green with none of its migrations
+    // applied (or checked).
+    let probe;
+    try {
+        probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
+    }
+    catch (e) {
         results.push({
             kind: "migrations",
             label: "migrations",
-            action: "skipped",
-            reason: "/raw-query/execute not available on this target",
+            action: "failed",
+            reason: noSqlEndpointReason(input.sqlRunnerToken, e.message.slice(0, 160)),
+        });
+        return results;
+    }
+    if (probe === null || !probe.success || probe.results?.[0]?.success === false) {
+        results.push({
+            kind: "migrations",
+            label: "migrations",
+            action: "failed",
+            reason: noSqlEndpointReason(input.sqlRunnerToken, probe?.results?.[0]?.error),
         });
         return results;
     }
@@ -236,7 +254,7 @@ export async function reconcileMigrations(input) {
     // Tracker create is a schema mutation → do it only outside dry-run. In
     // dry-run, if the tracker is missing, treat everything as NEW (accurate).
     if (!input.opts.dryRun) {
-        const ok = await ensureTracker(input.client);
+        const ok = await ensureTracker(input.client, input.sqlRunnerToken);
         if (!ok) {
             results.push({
                 kind: "migrations",
@@ -247,7 +265,7 @@ export async function reconcileMigrations(input) {
             return results;
         }
     }
-    const tracker = (await fetchTracker(input.client)) ?? new Map();
+    const tracker = (await fetchTracker(input.client, input.sqlRunnerToken)) ?? new Map();
     for (const file of files) {
         const label = `migrations/${file.key}`;
         const recordedHash = tracker.get(file.key);
@@ -262,7 +280,7 @@ export async function reconcileMigrations(input) {
         // stored hash changes; the migration is not re-run.
         if (recordedHash === file.legacyHash) {
             if (!input.opts.dryRun) {
-                await rawQuery(input.client, `UPDATE ${TRACKER_TABLE} SET sha256 = ${sqlLiteral(file.hash)} WHERE filename = ${sqlLiteral(file.key)}`);
+                await rawQuery(input.client, `UPDATE ${TRACKER_TABLE} SET sha256 = ${sqlLiteral(file.hash)} WHERE filename = ${sqlLiteral(file.key)}`, input.sqlRunnerToken);
             }
             results.push({
                 kind: "migrations",
@@ -325,7 +343,7 @@ export async function reconcileMigrations(input) {
             results.push({ kind: "migrations", label, action: "failed", reason: failedReason });
             continue;
         }
-        const rec = await insertTrackerRow(input.client, file.key, file.hash);
+        const rec = await insertTrackerRow(input.client, file.key, file.hash, input.sqlRunnerToken);
         if (!rec.ok) {
             results.push({
                 kind: "migrations",
@@ -345,13 +363,28 @@ export async function reconcileMigrations(input) {
 // tells the caller the file was edited since the target env applied it.
 export async function adoptMigrations(input) {
     const results = [];
-    const probe = await rawQuery(input.client, "SELECT 1 AS ok");
-    if (probe === null) {
+    // Probe the SQL endpoint. A target we cannot run SQL on FAILS: reporting
+    // "skipped" here let a deploy finish green with none of its migrations
+    // applied (or checked).
+    let probe;
+    try {
+        probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
+    }
+    catch (e) {
         results.push({
             kind: "migrations",
             label: "migrations",
-            action: "skipped",
-            reason: "/raw-query/execute not available on this target",
+            action: "failed",
+            reason: noSqlEndpointReason(input.sqlRunnerToken, e.message.slice(0, 160)),
+        });
+        return results;
+    }
+    if (probe === null || !probe.success || probe.results?.[0]?.success === false) {
+        results.push({
+            kind: "migrations",
+            label: "migrations",
+            action: "failed",
+            reason: noSqlEndpointReason(input.sqlRunnerToken, probe?.results?.[0]?.error),
         });
         return results;
     }
@@ -359,7 +392,7 @@ export async function adoptMigrations(input) {
     if (files.length === 0)
         return results;
     if (!input.opts.dryRun) {
-        const ok = await ensureTracker(input.client);
+        const ok = await ensureTracker(input.client, input.sqlRunnerToken);
         if (!ok) {
             results.push({
                 kind: "migrations",
@@ -370,7 +403,7 @@ export async function adoptMigrations(input) {
             return results;
         }
     }
-    const tracker = (await fetchTracker(input.client)) ?? new Map();
+    const tracker = (await fetchTracker(input.client, input.sqlRunnerToken)) ?? new Map();
     for (const file of files) {
         const label = `migrations/${file.key}`;
         const recordedHash = tracker.get(file.key);
@@ -396,7 +429,7 @@ export async function adoptMigrations(input) {
             });
             continue;
         }
-        const rec = await insertTrackerRow(input.client, file.key, file.hash);
+        const rec = await insertTrackerRow(input.client, file.key, file.hash, input.sqlRunnerToken);
         if (!rec.ok) {
             results.push({
                 kind: "migrations",

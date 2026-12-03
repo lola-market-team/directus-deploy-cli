@@ -1,5 +1,6 @@
 import { diffSubset, formatDiffPath } from "../diff.js";
 import { sanitizeForWrite } from "../sanitize.js";
+import { execSql } from "../sql-endpoint.js";
 // Identifier whitelist for building raw ALTER TABLE ADD CONSTRAINT SQL. Every
 // value we splice in comes from a snapshot JSON file in-repo (never user
 // input), but constrain the shape to snake_case/alnum anyway so a typo can't
@@ -16,9 +17,9 @@ function assertIdent(name, kind) {
 // constraint_name. Constraint names are cosmetic: a snapshot that pins
 // `<coll>_<field>_fkey` while Postgres has `<coll>_<field>_foreign` should
 // NOT report drift as long as the column-level FK relationship matches.
-// Returns null when /raw-query/execute is unavailable so callers can skip
+// Returns null when no SQL endpoint answers (execSql: sql-runner or raw-query) so callers can skip
 // FK checks gracefully. See issues #18, #19.
-async function loadFkConstraints(client, tables) {
+async function loadFkConstraints(client, tables, sqlRunnerToken) {
     // Filter identifiers before we splice them into SQL literals below. The
     // in-clause uses single-quoted strings; combined with IDENT_RE the values
     // are safe. Same defense applies in buildAddConstraintSql.
@@ -46,7 +47,7 @@ async function loadFkConstraints(client, tables) {
         `AND (SELECT count(*) FROM information_schema.key_column_usage k2 ` +
         `WHERE k2.constraint_name = tc.constraint_name AND k2.table_schema = tc.table_schema) = 1`;
     try {
-        const r = (await client.postRaw("/raw-query/execute", { query }));
+        const r = (await execSql(client, query, sqlRunnerToken));
         const inner = r?.results?.[0];
         if (!r?.success || !inner?.success)
             return null;
@@ -107,7 +108,7 @@ function buildAddConstraintSql(input) {
 // constraint") doesn't hint at *how many* orphans exist, which is the
 // difference between a five-minute fix (a handful) and a data-model
 // conversation (millions). See #22.
-async function summarizeOrphans(client, collection, field, fkTable, fkColumn) {
+async function summarizeOrphans(client, collection, field, fkTable, fkColumn, sqlRunnerToken) {
     if (!IDENT_RE.test(collection) || !IDENT_RE.test(field))
         return null;
     if (!IDENT_RE.test(fkTable) || !IDENT_RE.test(fkColumn))
@@ -116,7 +117,7 @@ async function summarizeOrphans(client, collection, field, fkTable, fkColumn) {
         `LEFT JOIN "${fkTable}" p ON c."${field}" = p."${fkColumn}" ` +
         `WHERE c."${field}" IS NOT NULL AND p."${fkColumn}" IS NULL`;
     try {
-        const r = (await client.postRaw("/raw-query/execute", { query }));
+        const r = (await execSql(client, query, sqlRunnerToken));
         const inner = r?.results?.[0];
         if (!r?.success || !inner?.success)
             return null;
@@ -158,13 +159,13 @@ export async function reconcileRelations(input) {
                 tablesToQuery.push(collection);
         }
     }
-    const pgFks = await loadFkConstraints(input.client, tablesToQuery);
-    // #19: warn once when the check was expected to run but /raw-query/execute
-    // is unavailable. Without this, silent-skip masks real drift on envs that
+    const pgFks = await loadFkConstraints(input.client, tablesToQuery, input.sqlRunnerToken);
+    // #19: warn once when the check was expected to run but no SQL endpoint
+    // (sql-runner / raw-query) answered. Without this, silent-skip masks real drift on envs that
     // lack the extension.
     if (pgFks === null && expectedFkCount > 0) {
         process.stderr.write(`relations: could not query information_schema.table_constraints ` +
-            `(raw-query endpoint unavailable?) — FK drift check skipped for ` +
+            `(no SQL endpoint: set SQL_RUNNER_<TARGET>_TOKEN, or raw-query is not installed) — FK drift check skipped for ` +
             `${expectedFkCount} relation(s)\n`);
     }
     for (const label of rejectedNonPublic) {
@@ -245,14 +246,14 @@ export async function reconcileRelations(input) {
                             field,
                             schema: desiredSchema,
                         });
-                        const r = (await input.client.postRaw("/raw-query/execute", { query: sql }));
+                        const r = (await execSql(input.client, sql, input.sqlRunnerToken));
                         const inner = r?.results?.[0];
                         if (!r?.success || !inner?.success) {
-                            const baseReason = inner?.error ?? "raw-query rejected ALTER TABLE";
+                            const baseReason = inner?.error ?? "SQL endpoint rejected ALTER TABLE";
                             // #22: orphans are the common cause of ADD CONSTRAINT failing
                             // ("violates foreign key constraint" without a count). Try to
                             // enrich the failure with a specific number.
-                            const orphanNote = await summarizeOrphans(input.client, collection, field, String(desiredSchema.foreign_key_table), String(desiredSchema.foreign_key_column ?? "id"));
+                            const orphanNote = await summarizeOrphans(input.client, collection, field, String(desiredSchema.foreign_key_table), String(desiredSchema.foreign_key_column ?? "id"), input.sqlRunnerToken);
                             results.push({
                                 kind: "relations",
                                 label,

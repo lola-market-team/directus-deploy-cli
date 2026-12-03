@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 // The targets file (directus-deploy.targets.json) — one entry per environment.
@@ -53,4 +54,33 @@ export async function loadTargets(path: string): Promise<TargetsFile> {
     throw new Error(`invalid targets file at ${path}: missing 'targets' object`);
   }
   return parsed;
+}
+
+// Token for the sql-runner extension's /sql-runner/execute endpoint (distinct
+// from the Directus admin token — see the extension's guard). Migrations route
+// through sql-runner only when this resolves; otherwise the reconciler falls
+// back to the raw-query path. Resolution order:
+//   1. SQL_RUNNER_TOKEN — generic override, also the only path when --url is
+//      used without a named target.
+//   2. per-target `sql_runner_token_env` field in the targets file, else
+//   3. SQL_RUNNER_<UPPER>_TOKEN convention (e.g. SQL_RUNNER_TEST_TOKEN).
+export function resolveSqlRunnerToken(
+  target: string | undefined,
+  targetsFile: string,
+): string | undefined {
+  if (process.env.SQL_RUNNER_TOKEN) return process.env.SQL_RUNNER_TOKEN;
+  if (!target) return undefined;
+  let tokenEnv = `SQL_RUNNER_${target.toUpperCase()}_TOKEN`;
+  if (existsSync(targetsFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(targetsFile, "utf8")) as {
+        targets?: Record<string, { sql_runner_token_env?: string }>;
+      };
+      const field = parsed.targets?.[target]?.sql_runner_token_env;
+      if (field) tokenEnv = field;
+    } catch {
+      /* fall through to the convention */
+    }
+  }
+  return process.env[tokenEnv];
 }

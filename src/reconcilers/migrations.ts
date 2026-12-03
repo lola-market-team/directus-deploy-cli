@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { join, extname } from "node:path";
 import type { ApplyOptions, DirectusClient, EntityResult } from "../types.js";
 import { splitSql } from "../sql.js";
+import { execSql, noSqlEndpointReason } from "../sql-endpoint.js";
 
 // Migration reconciler with a content-hash tracker table.
 //
@@ -24,8 +25,8 @@ import { splitSql } from "../sql.js";
 // via some prior mechanism needs a one-shot import that inserts each file's
 // (name, hash) WITHOUT running the SQL. Prevents duplicate application.
 //
-// Uses Directus's /raw-query/execute endpoint. A missing endpoint yields a
-// clean skip rather than N confusing errors.
+// Every statement goes through execSql(): sql-runner when a token is set,
+// else the old /raw-query/execute. No usable endpoint = a failed result.
 
 const TRACKER_TABLE = "_directus_deploy_migrations";
 const CREATE_TRACKER = `
@@ -55,19 +56,22 @@ export interface MigrationReconcileInput {
   sqlRunnerToken?: string;
 }
 
-interface RawQueryResult {
-  success: boolean;
-  results?: Array<{ success: boolean; error?: string; data?: unknown[]; query?: string }>;
-}
+type RawQueryResult = import("../sql-endpoint.js").RawShape;
 
-async function rawQuery(client: DirectusClient, sql: string): Promise<RawQueryResult | null> {
+// One statement through sql-runner when a token is set, else raw-query.
+// Returns null when the endpoint is not installed (404).
+async function rawQuery(
+  client: DirectusClient,
+  sql: string,
+  sqlRunnerToken?: string,
+): Promise<RawQueryResult | null> {
   try {
-    const r = (await client.postRaw("/raw-query/execute", { query: sql })) as unknown;
+    const r = (await execSql(client, sql, sqlRunnerToken)) as unknown;
     if (r === null || typeof r !== "object") return null;
     return r as RawQueryResult;
   } catch (e) {
     const msg = (e as Error).message;
-    if (msg.includes(" 404 ")) return null;
+    if (msg.includes(" 404 ") || msg.startsWith("404 ")) return null;
     throw e;
   }
 }
@@ -169,13 +173,13 @@ export function normalizeSqlForHash(raw: string): string {
     .join(" ");
 }
 
-async function ensureTracker(client: DirectusClient): Promise<boolean> {
-  const r = await rawQuery(client, CREATE_TRACKER);
+async function ensureTracker(client: DirectusClient, token?: string): Promise<boolean> {
+  const r = await rawQuery(client, CREATE_TRACKER, token);
   return !!r?.success && !!r?.results?.[0]?.success;
 }
 
-async function fetchTracker(client: DirectusClient): Promise<Map<string, string> | null> {
-  const r = await rawQuery(client, `SELECT filename, sha256 FROM ${TRACKER_TABLE}`);
+async function fetchTracker(client: DirectusClient, token?: string): Promise<Map<string, string> | null> {
+  const r = await rawQuery(client, `SELECT filename, sha256 FROM ${TRACKER_TABLE}`, token);
   if (r === null) return null;
   if (!r.success) return null;
   const first = r.results?.[0];
@@ -198,10 +202,12 @@ async function insertTrackerRow(
   client: DirectusClient,
   filename: string,
   hash: string,
+  token?: string,
 ): Promise<{ ok: boolean; reason?: string }> {
   const r = await rawQuery(
     client,
     `INSERT INTO ${TRACKER_TABLE} (filename, sha256) VALUES (${sqlLiteral(filename)}, ${sqlLiteral(hash)}) ON CONFLICT (filename) DO NOTHING`,
+    token,
   );
   const inner = r?.results?.[0];
   if (!r?.success || !inner?.success) {
@@ -272,13 +278,27 @@ export async function reconcileMigrations(
 ): Promise<EntityResult[]> {
   const results: EntityResult[] = [];
 
-  const probe = await rawQuery(input.client, "SELECT 1 AS ok");
-  if (probe === null) {
+  // Probe the SQL endpoint. A target we cannot run SQL on FAILS: reporting
+  // "skipped" here let a deploy finish green with none of its migrations
+  // applied (or checked).
+  let probe: RawQueryResult | null;
+  try {
+    probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
+  } catch (e) {
     results.push({
       kind: "migrations",
       label: "migrations",
-      action: "skipped",
-      reason: "/raw-query/execute not available on this target",
+      action: "failed",
+      reason: noSqlEndpointReason(input.sqlRunnerToken, (e as Error).message.slice(0, 160)),
+    });
+    return results;
+  }
+  if (probe === null || !probe.success || probe.results?.[0]?.success === false) {
+    results.push({
+      kind: "migrations",
+      label: "migrations",
+      action: "failed",
+      reason: noSqlEndpointReason(input.sqlRunnerToken, probe?.results?.[0]?.error),
     });
     return results;
   }
@@ -289,7 +309,7 @@ export async function reconcileMigrations(
   // Tracker create is a schema mutation → do it only outside dry-run. In
   // dry-run, if the tracker is missing, treat everything as NEW (accurate).
   if (!input.opts.dryRun) {
-    const ok = await ensureTracker(input.client);
+    const ok = await ensureTracker(input.client, input.sqlRunnerToken);
     if (!ok) {
       results.push({
         kind: "migrations",
@@ -301,7 +321,7 @@ export async function reconcileMigrations(
     }
   }
 
-  const tracker = (await fetchTracker(input.client)) ?? new Map<string, string>();
+  const tracker = (await fetchTracker(input.client, input.sqlRunnerToken)) ?? new Map<string, string>();
 
   for (const file of files) {
     const label = `migrations/${file.key}`;
@@ -322,6 +342,7 @@ export async function reconcileMigrations(
         await rawQuery(
           input.client,
           `UPDATE ${TRACKER_TABLE} SET sha256 = ${sqlLiteral(file.hash)} WHERE filename = ${sqlLiteral(file.key)}`,
+          input.sqlRunnerToken,
         );
       }
       results.push({
@@ -389,7 +410,7 @@ export async function reconcileMigrations(
       continue;
     }
 
-    const rec = await insertTrackerRow(input.client, file.key, file.hash);
+    const rec = await insertTrackerRow(input.client, file.key, file.hash, input.sqlRunnerToken);
     if (!rec.ok) {
       results.push({
         kind: "migrations",
@@ -414,13 +435,27 @@ export async function adoptMigrations(
 ): Promise<EntityResult[]> {
   const results: EntityResult[] = [];
 
-  const probe = await rawQuery(input.client, "SELECT 1 AS ok");
-  if (probe === null) {
+  // Probe the SQL endpoint. A target we cannot run SQL on FAILS: reporting
+  // "skipped" here let a deploy finish green with none of its migrations
+  // applied (or checked).
+  let probe: RawQueryResult | null;
+  try {
+    probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
+  } catch (e) {
     results.push({
       kind: "migrations",
       label: "migrations",
-      action: "skipped",
-      reason: "/raw-query/execute not available on this target",
+      action: "failed",
+      reason: noSqlEndpointReason(input.sqlRunnerToken, (e as Error).message.slice(0, 160)),
+    });
+    return results;
+  }
+  if (probe === null || !probe.success || probe.results?.[0]?.success === false) {
+    results.push({
+      kind: "migrations",
+      label: "migrations",
+      action: "failed",
+      reason: noSqlEndpointReason(input.sqlRunnerToken, probe?.results?.[0]?.error),
     });
     return results;
   }
@@ -429,7 +464,7 @@ export async function adoptMigrations(
   if (files.length === 0) return results;
 
   if (!input.opts.dryRun) {
-    const ok = await ensureTracker(input.client);
+    const ok = await ensureTracker(input.client, input.sqlRunnerToken);
     if (!ok) {
       results.push({
         kind: "migrations",
@@ -441,7 +476,7 @@ export async function adoptMigrations(
     }
   }
 
-  const tracker = (await fetchTracker(input.client)) ?? new Map<string, string>();
+  const tracker = (await fetchTracker(input.client, input.sqlRunnerToken)) ?? new Map<string, string>();
 
   for (const file of files) {
     const label = `migrations/${file.key}`;
@@ -471,7 +506,7 @@ export async function adoptMigrations(
       continue;
     }
 
-    const rec = await insertTrackerRow(input.client, file.key, file.hash);
+    const rec = await insertTrackerRow(input.client, file.key, file.hash, input.sqlRunnerToken);
     if (!rec.ok) {
       results.push({
         kind: "migrations",

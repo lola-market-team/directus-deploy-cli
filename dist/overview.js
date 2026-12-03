@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDirectusClient } from "./http.js";
 import { run } from "./runner.js";
+import { resolveSqlRunnerToken } from "./targets.js";
 import { diffExtensions, loadTargets, workspaceDepSrcPaths, extensionsByBundledPackage } from "./extensions.js";
 // Per-check deadline. Applies to every leg of a target check — git, HTTP
 // reconcilers, and drift probes alike. 0 disables. See #39: before this, one
@@ -400,6 +401,7 @@ async function checkTarget(input) {
         return out;
     }
     const client = createDirectusClient({ baseUrl: input.baseUrl, token });
+    const sqlRunnerToken = resolveSqlRunnerToken(input.name, input.targetsFile);
     const p = (rel) => join(input.layoutRoot, rel);
     const migPromise = track("migrations", async () => {
         try {
@@ -408,6 +410,7 @@ async function checkTarget(input) {
                 migrationsDir: p(LAYOUT.migrationsDir),
                 extensionsDir: p(LAYOUT.extensionsDir),
                 includeExtensions: true,
+                sqlRunnerToken,
                 client,
                 opts: { dryRun: true },
             });
@@ -449,6 +452,7 @@ async function checkTarget(input) {
                 extensionsDir: p(LAYOUT.extensionsDir),
                 includeExtensions: true,
                 seedDir: p(LAYOUT.seedDir),
+                sqlRunnerToken,
                 client,
                 opts: { dryRun: true },
                 entities: new Set([...CONFIG_ENTITIES, "seeds"]),

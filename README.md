@@ -143,6 +143,22 @@ The server auto-loads `.env` from its cwd, so pointing `cwd` at the backend repo
 }
 ```
 
+## SQL endpoint (migrations, register, relations)
+
+Everything that runs SQL on a target — the migrations probe and tracker,
+migration files, register adoption, and the relations FK checks — goes through
+the backend's **`sql-runner`** extension when a runner token resolves:
+
+1. `SQL_RUNNER_TOKEN` (also the only path with `--url` and no named target), else
+2. the target's `sql_runner_token_env` field in the targets file, else
+3. `SQL_RUNNER_<TARGET>_TOKEN` (e.g. `SQL_RUNNER_PROD_TOKEN`).
+
+Without a token it falls back to the third-party `/raw-query/execute`. When
+neither answers, `migrations` and `register` **fail** (since 0.30.0; before,
+they reported `skipped` and the run stayed green with nothing applied).
+`plan`, `apply`, `diff`, `overview`, `migrations status` and `migrations adopt`
+all pick the token up.
+
 ## On-disk layout
 
 Compatible with the `directus-sync`-style tree:

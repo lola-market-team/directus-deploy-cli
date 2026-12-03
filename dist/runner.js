@@ -76,6 +76,7 @@ export async function run(input) {
             relationsByCollection: snapshot.relationsByCollection,
             client: input.client,
             opts: input.opts,
+            sqlRunnerToken: input.sqlRunnerToken,
         })));
     }
     // Auto-id entities need an identity index built once per phase.

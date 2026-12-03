@@ -43,6 +43,19 @@ function mockClient(overrides: Partial<DirectusClient> = {}): DirectusClient {
 }
 
 describe("reconcileRegister", () => {
+  it("fails (does not skip) when no SQL endpoint answers", async () => {
+    const dir = await registerDirWith({ "t.json": { table: "t" } });
+    const client = mockClient({
+      postRaw: vi.fn(async () => {
+        throw new Error("404 https://x/raw-query/execute :: not found");
+      }),
+    });
+    const results = await reconcileRegister({ registerDir: dir, client, opts: { dryRun: true } });
+    expect(results).toEqual([
+      expect.objectContaining({ label: "register/*", action: "failed", reason: expect.stringContaining("SQL_RUNNER_") }),
+    ]);
+  });
+
   it("refuses a manifest for a Directus system collection", async () => {
     // Left unguarded this is actively destructive, not merely unsupported:
     // directus_users has no directus_collections row (system collections are
@@ -127,7 +140,14 @@ describe("reconcileRegister", () => {
     const raw = rawQueryStub({ adopted: false });
     const client = mockClient({
       postRaw: vi.fn(async (path: string, body: unknown) => {
-        if (path === "/sql-runner/execute") return { success: true };
+        if (path === "/sql-runner/execute") {
+          const b = body as { sql?: string; wrap?: unknown };
+          if (b.wrap === false) return { success: true }; // the adopt INSERT
+          // Reads/probe arrive as { sql }: answer them like raw-query would,
+          // in sql-runner's { success, rows } shape.
+          const r = (await raw(path, { query: b.sql })) as { results: Array<{ data: unknown[] }> };
+          return { success: true, rows: r.results[0]!.data };
+        }
         return raw(path, body);
       }),
     });
@@ -139,7 +159,11 @@ describe("reconcileRegister", () => {
     });
 
     const calls = (client.postRaw as ReturnType<typeof vi.fn>).mock.calls;
-    const runnerCall = calls.find((c) => c[0] === "/sql-runner/execute");
+    // With a token, nothing at all goes to raw-query — probe and reads included.
+    expect(calls.some((c) => c[0] === "/raw-query/execute")).toBe(false);
+    const runnerCall = calls.find(
+      (c) => c[0] === "/sql-runner/execute" && (c[1] as { wrap?: unknown }).wrap === false,
+    );
     expect(runnerCall).toBeDefined();
     // The full note (';' and all) reaches sql-runner intact, apostrophe escaped.
     expect(String((runnerCall![1] as { sql: string }).sql)).toContain("the FSM is the sole writer.");
