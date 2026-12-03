@@ -1,22 +1,24 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-async function rawQuery(client, sql) {
+import { execSql, noSqlEndpointReason } from "../sql-endpoint.js";
+// One read/probe statement: sql-runner when a token is set, else raw-query.
+async function rawQuery(client, sql, sqlRunnerToken) {
     try {
-        const r = (await client.postRaw("/raw-query/execute", { query: sql }));
-        if (r === null || typeof r !== "object")
+        const res = await execSql(client, sql, sqlRunnerToken);
+        if (res === null || typeof res !== "object")
             return { ok: false, data: [], error: "no response" };
-        const res = r;
         const inner = res.results?.[0];
         if (!res.success || !inner?.success) {
-            return { ok: false, data: [], error: inner?.error ?? "unknown raw-query error" };
+            return { ok: false, data: [], error: inner?.error ?? "unknown SQL error" };
         }
         return { ok: true, data: inner.data ?? [] };
     }
     catch (e) {
         const msg = e.message;
-        if (msg.includes(" 404 "))
-            return { ok: false, data: [], error: "raw-query not available" };
-        return { ok: false, data: [], error: msg };
+        if (msg.includes(" 404 ") || msg.startsWith("404 ")) {
+            return { ok: false, data: [], error: "SQL endpoint not available", unavailable: true };
+        }
+        return { ok: false, data: [], error: msg, unavailable: true };
     }
 }
 // Run a single write statement. When a sql-runner token is available, send it
@@ -88,14 +90,15 @@ export async function reconcileRegister(input) {
     const manifests = await readManifests(input.registerDir);
     if (manifests.length === 0)
         return results;
-    // Probe raw-query — same pattern as migrations reconciler.
-    const probe = await rawQuery(input.client, "SELECT 1 AS ok");
+    // Probe the SQL endpoint — same rule as the migrations reconciler: no
+    // usable endpoint FAILS, so a deploy cannot go green with nothing adopted.
+    const probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
     if (!probe.ok) {
         results.push({
             kind: "migrations",
             label: "register/*",
-            action: "skipped",
-            reason: "raw-query endpoint not available",
+            action: "failed",
+            reason: noSqlEndpointReason(input.sqlRunnerToken, probe.error),
         });
         return results;
     }
@@ -134,7 +137,7 @@ export async function reconcileRegister(input) {
             continue;
         }
         // 1. Table must exist.
-        const exists = await rawQuery(input.client, `SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${sqlLiteral(table)}`);
+        const exists = await rawQuery(input.client, `SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${sqlLiteral(table)}`, input.sqlRunnerToken);
         if (!exists.ok || exists.data.length === 0) {
             results.push({
                 kind: "migrations",
@@ -145,7 +148,7 @@ export async function reconcileRegister(input) {
             continue;
         }
         // 2. Adopt collection if not yet in directus_collections.
-        const adopted = await rawQuery(input.client, `SELECT 1 AS ok FROM directus_collections WHERE collection = ${sqlLiteral(table)}`);
+        const adopted = await rawQuery(input.client, `SELECT 1 AS ok FROM directus_collections WHERE collection = ${sqlLiteral(table)}`, input.sqlRunnerToken);
         if (!adopted.ok) {
             results.push({ kind: "migrations", label, action: "failed", reason: adopted.error ?? "" });
             continue;
@@ -217,7 +220,7 @@ export async function reconcileRegister(input) {
           AND c.column_name NOT IN (
             SELECT field FROM directus_fields WHERE collection = ${sqlLiteral(table)}
           )
-        ORDER BY c.ordinal_position`);
+        ORDER BY c.ordinal_position`, input.sqlRunnerToken);
         if (!colsRes.ok) {
             results.push({ kind: "migrations", label, action: "failed", reason: colsRes.error ?? "" });
             continue;

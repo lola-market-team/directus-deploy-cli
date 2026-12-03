@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolveSqlRunnerToken } from "./targets.js";
 import { Command } from "commander";
 import { readFileSync, existsSync } from "node:fs";
 import { run } from "./runner.js";
@@ -58,33 +59,6 @@ function resolveTargetCredentials(name, targetsFile) {
         throw new Error(`target '${name}' resolved from ${targetsFile}, but ${tokenEnv} is not set in env`);
     }
     return { url: entry.base_url, token, label: name };
-}
-// Token for the sql-runner extension's /sql-runner/execute endpoint (distinct
-// from the Directus admin token — see the extension's guard). Migrations route
-// through sql-runner only when this resolves; otherwise the reconciler falls
-// back to the raw-query path. Resolution order:
-//   1. SQL_RUNNER_TOKEN — generic override, also the only path when --url is
-//      used without a named target.
-//   2. per-target `sql_runner_token_env` field in the targets file, else
-//   3. SQL_RUNNER_<UPPER>_TOKEN convention (e.g. SQL_RUNNER_TEST_TOKEN).
-function resolveSqlRunnerToken(target, targetsFile) {
-    if (process.env.SQL_RUNNER_TOKEN)
-        return process.env.SQL_RUNNER_TOKEN;
-    if (!target)
-        return undefined;
-    let tokenEnv = `SQL_RUNNER_${target.toUpperCase()}_TOKEN`;
-    if (existsSync(targetsFile)) {
-        try {
-            const parsed = JSON.parse(readFileSync(targetsFile, "utf8"));
-            const field = parsed.targets?.[target]?.sql_runner_token_env;
-            if (field)
-                tokenEnv = field;
-        }
-        catch {
-            /* fall through to the convention */
-        }
-    }
-    return process.env[tokenEnv];
 }
 function resolveConnection(opts) {
     let url = opts.url ?? process.env.DIRECTUS_URL;
@@ -370,7 +344,7 @@ program
     if (!opts.target) {
         throw new Error("--target <name> required for diff (used to look up base_url + token)");
     }
-    const { url, token, target } = resolveConnection(opts);
+    const { url, token, target, sqlRunnerToken } = resolveConnection(opts);
     const client = createDirectusClient({ baseUrl: url, token });
     // 1) Migrations
     const { reconcileMigrations } = await import("./reconcilers/migrations.js");
@@ -378,10 +352,12 @@ program
         migrationsDir: opts.migrationsDir,
         extensionsDir: opts.extensionsDir,
         includeExtensions: opts.includeExtensions,
+        sqlRunnerToken,
         client,
         opts: { dryRun: true },
     });
     const migUnreachable = migResults.length === 1 && migResults[0]?.label === "migrations";
+    const migUnreachableReason = migUnreachable ? migResults[0]?.reason : undefined;
     let migApplied = 0, migPending = 0, migMutated = 0;
     const migPendingList = [];
     const migMutatedList = [];
@@ -498,7 +474,7 @@ program
         lines.push("");
         // migrations
         if (migUnreachable) {
-            lines.push("migrations   ⚠ target unreachable (raw-query endpoint missing)");
+            lines.push(`migrations   ⚠ cannot run SQL on target: ${migUnreachableReason ?? "no SQL endpoint"}`);
         }
         else {
             const mstat = migPending === 0 && migMutated === 0 ? "✓" : "✗";
@@ -647,13 +623,14 @@ migrationsGroup
     .option("--dry-run", "report what would be adopted, don't write")
     .option("--json", "emit JSON report instead of human-readable")
     .action(async (opts) => {
-    const { url, token, target } = resolveConnection(opts);
+    const { url, token, target, sqlRunnerToken } = resolveConnection(opts);
     const client = createDirectusClient({ baseUrl: url, token });
     const { adoptMigrations } = await import("./reconcilers/migrations.js");
     const results = await adoptMigrations({
         migrationsDir: opts.migrationsDir,
         extensionsDir: opts.extensionsDir,
         includeExtensions: opts.includeExtensions,
+        sqlRunnerToken,
         client,
         opts: { dryRun: Boolean(opts.dryRun) },
     });
@@ -682,19 +659,19 @@ migrationsGroup
     .option("--no-include-extensions", "skip extensions/*/migrations/*.sql (root only)")
     .option("--json", "emit JSON output instead of human-readable")
     .action(async (opts) => {
-    const { url, token, target } = resolveConnection(opts);
+    const { url, token, target, sqlRunnerToken } = resolveConnection(opts);
     const client = createDirectusClient({ baseUrl: url, token });
     const { reconcileMigrations } = await import("./reconcilers/migrations.js");
     const results = await reconcileMigrations({
         migrationsDir: opts.migrationsDir,
         extensionsDir: opts.extensionsDir,
         includeExtensions: opts.includeExtensions,
+        sqlRunnerToken,
         client,
         opts: { dryRun: true },
     });
-    // Detect unreachable target: reconciler emits a single skipped result
-    // with label "migrations" (not "migrations/<file>") when /raw-query/execute
-    // is missing.
+    // Detect unreachable target: reconciler emits a single failed result with
+    // label "migrations" (not "migrations/<file>") when no SQL endpoint answers.
     const unreachable = results.length === 1 && results[0]?.label === "migrations";
     if (unreachable) {
         const reason = results[0]?.reason ?? "target unreachable";

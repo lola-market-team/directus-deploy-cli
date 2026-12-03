@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ApplyOptions, DirectusClient, EntityResult } from "../types.js";
+import { execSql, noSqlEndpointReason } from "../sql-endpoint.js";
 
 // Register raw-SQL-created tables with Directus, idempotently. Each manifest
 // at `migrations/register/<table>.json` describes a table whose columns exist
@@ -14,9 +15,8 @@ import type { ApplyOptions, DirectusClient, EntityResult } from "../types.js";
 //
 // Idempotent: re-running after a fully-registered table is a no-op.
 //
-// Adopts raw-SQL tables into Directus. Uses
-// /raw-query/execute (same as migrations reconciler). Skips cleanly if the
-// raw-query endpoint isn't installed on the target.
+// Adopts raw-SQL tables into Directus. SQL goes through execSql(): sql-runner
+// when a token is set, else /raw-query/execute. No usable endpoint = failed.
 
 interface RegisterManifest {
   table: string;
@@ -42,28 +42,26 @@ export interface RegisterReconcileInput {
   sqlRunnerToken?: string;
 }
 
-interface RawQueryResult {
-  success: boolean;
-  results?: Array<{ success: boolean; error?: string; data?: unknown[] }>;
-}
-
+// One read/probe statement: sql-runner when a token is set, else raw-query.
 async function rawQuery(
   client: DirectusClient,
   sql: string,
-): Promise<{ ok: boolean; data: unknown[]; error?: string }> {
+  sqlRunnerToken?: string,
+): Promise<{ ok: boolean; data: unknown[]; error?: string; unavailable?: boolean }> {
   try {
-    const r = (await client.postRaw("/raw-query/execute", { query: sql })) as unknown;
-    if (r === null || typeof r !== "object") return { ok: false, data: [], error: "no response" };
-    const res = r as RawQueryResult;
+    const res = await execSql(client, sql, sqlRunnerToken);
+    if (res === null || typeof res !== "object") return { ok: false, data: [], error: "no response" };
     const inner = res.results?.[0];
     if (!res.success || !inner?.success) {
-      return { ok: false, data: [], error: inner?.error ?? "unknown raw-query error" };
+      return { ok: false, data: [], error: inner?.error ?? "unknown SQL error" };
     }
     return { ok: true, data: inner.data ?? [] };
   } catch (e) {
     const msg = (e as Error).message;
-    if (msg.includes(" 404 ")) return { ok: false, data: [], error: "raw-query not available" };
-    return { ok: false, data: [], error: msg };
+    if (msg.includes(" 404 ") || msg.startsWith("404 ")) {
+      return { ok: false, data: [], error: "SQL endpoint not available", unavailable: true };
+    }
+    return { ok: false, data: [], error: msg, unavailable: true };
   }
 }
 
@@ -139,14 +137,15 @@ export async function reconcileRegister(
   const manifests = await readManifests(input.registerDir);
   if (manifests.length === 0) return results;
 
-  // Probe raw-query — same pattern as migrations reconciler.
-  const probe = await rawQuery(input.client, "SELECT 1 AS ok");
+  // Probe the SQL endpoint — same rule as the migrations reconciler: no
+  // usable endpoint FAILS, so a deploy cannot go green with nothing adopted.
+  const probe = await rawQuery(input.client, "SELECT 1 AS ok", input.sqlRunnerToken);
   if (!probe.ok) {
     results.push({
       kind: "migrations",
       label: "register/*",
-      action: "skipped",
-      reason: "raw-query endpoint not available",
+      action: "failed",
+      reason: noSqlEndpointReason(input.sqlRunnerToken, probe.error),
     });
     return results;
   }
@@ -192,6 +191,7 @@ export async function reconcileRegister(
     const exists = await rawQuery(
       input.client,
       `SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${sqlLiteral(table)}`,
+      input.sqlRunnerToken,
     );
     if (!exists.ok || exists.data.length === 0) {
       results.push({
@@ -207,6 +207,7 @@ export async function reconcileRegister(
     const adopted = await rawQuery(
       input.client,
       `SELECT 1 AS ok FROM directus_collections WHERE collection = ${sqlLiteral(table)}`,
+      input.sqlRunnerToken,
     );
     if (!adopted.ok) {
       results.push({ kind: "migrations", label, action: "failed", reason: adopted.error ?? "" });
@@ -288,6 +289,7 @@ export async function reconcileRegister(
             SELECT field FROM directus_fields WHERE collection = ${sqlLiteral(table)}
           )
         ORDER BY c.ordinal_position`,
+      input.sqlRunnerToken,
     );
     if (!colsRes.ok) {
       results.push({ kind: "migrations", label, action: "failed", reason: colsRes.error ?? "" });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDirectusClient } from "./http.js";
 import { run } from "./runner.js";
+import { resolveSqlRunnerToken } from "./targets.js";
 import { diffExtensions, loadTargets, workspaceDepSrcPaths, extensionsByBundledPackage } from "./extensions.js";
 import type { EntityKind } from "./types.js";
 
@@ -561,6 +562,7 @@ async function checkTarget(input: {
     return out;
   }
   const client = createDirectusClient({ baseUrl: input.baseUrl, token });
+  const sqlRunnerToken = resolveSqlRunnerToken(input.name, input.targetsFile);
   const p = (rel: string) => join(input.layoutRoot, rel);
 
   const migPromise = track("migrations", async (): Promise<Dimension<MigrationsSummary>> => {
@@ -570,6 +572,7 @@ async function checkTarget(input: {
         migrationsDir: p(LAYOUT.migrationsDir),
         extensionsDir: p(LAYOUT.extensionsDir),
         includeExtensions: true,
+        sqlRunnerToken,
         client,
         opts: { dryRun: true },
       });
@@ -603,6 +606,7 @@ async function checkTarget(input: {
         extensionsDir: p(LAYOUT.extensionsDir),
         includeExtensions: true,
         seedDir: p(LAYOUT.seedDir),
+        sqlRunnerToken,
         client,
         opts: { dryRun: true },
         entities: new Set<EntityKind>([...CONFIG_ENTITIES, "seeds"]),

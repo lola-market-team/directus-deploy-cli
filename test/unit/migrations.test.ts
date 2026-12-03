@@ -25,34 +25,23 @@ interface FakeRawQuery {
   tracker: Map<string, string>; // filename → sha256
   executedStatements: string[];
   sqlRunnerCalls: Array<{ sql: string; wrap: unknown; token?: string }>;
+  sqlRunnerReads: Array<{ sql: string; token?: string }>;
+  rawQueryCalls: () => number;
   probeAvailable: boolean;
 }
 
-function makeMockClient(opts: { probeAvailable?: boolean; preSeed?: Map<string, string> } = {}): FakeRawQuery {
+function makeMockClient(
+  opts: { probeAvailable?: boolean; runnerAvailable?: boolean; preSeed?: Map<string, string> } = {},
+): FakeRawQuery {
   const tracker = new Map(opts.preSeed ?? []);
   const executedStatements: string[] = [];
   const sqlRunnerCalls: Array<{ sql: string; wrap: unknown; token?: string }> = [];
   const probeAvailable = opts.probeAvailable ?? true;
+  const runnerAvailable = opts.runnerAvailable ?? true;
+  const sqlRunnerReads: Array<{ sql: string; token?: string }> = [];
+  let rawQueryCalls = 0;
 
-  const postRaw = vi.fn(async (path: string, body: unknown, headers?: Record<string, string>) => {
-    // Whole-file execution path (wrap:false). Records the call so tests can
-    // assert routing + header, then reports success like the real endpoint.
-    if (path === "/sql-runner/execute") {
-      const b = body as { sql?: string; wrap?: unknown };
-      sqlRunnerCalls.push({ sql: b?.sql ?? "", wrap: b?.wrap, token: headers?.["x-sql-runner-token"] });
-      return { success: true, durationMs: 1 };
-    }
-    if (path !== "/raw-query/execute") return {};
-    const query = (body as { query?: string })?.query ?? "";
-
-    // Endpoint unavailable — simulate 404.
-    if (!probeAvailable) {
-      const err = new Error("404 /raw-query/execute :: not found") as Error & { status: number };
-      (err as unknown as { status: number }).status = 404;
-      // The reconciler catches string ' 404 ' — include it.
-      throw new Error(" 404 /raw-query/execute :: not found");
-    }
-
+  const route = (query: string) => {
     const trimmed = query.trim();
     // Probe.
     if (/^SELECT\s+1\s+AS\s+ok/i.test(trimmed)) {
@@ -77,6 +66,29 @@ function makeMockClient(opts: { probeAvailable?: boolean; preSeed?: Map<string, 
     // Anything else: real migration SQL statement.
     executedStatements.push(query);
     return { success: true, results: [{ success: true, data: [] }] };
+  };
+
+  const postRaw = vi.fn(async (path: string, body: unknown, headers?: Record<string, string>) => {
+    if (path === "/sql-runner/execute") {
+      const b = body as { sql?: string; wrap?: unknown };
+      if (!runnerAvailable) throw new Error("404 /sql-runner/execute :: not found");
+      // Whole-file execution path (wrap:false). Records the call so tests can
+      // assert routing + header, then reports success like the real endpoint.
+      if (b?.wrap === false) {
+        sqlRunnerCalls.push({ sql: b?.sql ?? "", wrap: b?.wrap, token: headers?.["x-sql-runner-token"] });
+        return { success: true, durationMs: 1 };
+      }
+      // Probe / tracker statements: same routing as raw-query, answered in
+      // sql-runner's { success, rows } shape.
+      sqlRunnerReads.push({ sql: b?.sql ?? "", token: headers?.["x-sql-runner-token"] });
+      const r = route(b?.sql ?? "");
+      return { success: true, rows: r.results[0]!.data };
+    }
+    if (path !== "/raw-query/execute") return {};
+    rawQueryCalls += 1;
+    // Endpoint unavailable — simulate 404. The reconciler matches ' 404 '.
+    if (!probeAvailable) throw new Error(" 404 /raw-query/execute :: not found");
+    return route((body as { query?: string })?.query ?? "");
   });
 
   const client: DirectusClient = {
@@ -87,7 +99,15 @@ function makeMockClient(opts: { probeAvailable?: boolean; preSeed?: Map<string, 
     postRaw,
   };
 
-  return { client, tracker, executedStatements, sqlRunnerCalls, probeAvailable };
+  return {
+    client,
+    tracker,
+    executedStatements,
+    sqlRunnerCalls,
+    sqlRunnerReads,
+    rawQueryCalls: () => rawQueryCalls,
+    probeAvailable,
+  };
 }
 
 describe("reconcileMigrations", () => {
@@ -145,8 +165,10 @@ describe("reconcileMigrations", () => {
     expect(fake.sqlRunnerCalls).toEqual([{ sql: body, wrap: false, token: "runner-secret" }]);
     // The per-statement raw-query execution path was NOT used.
     expect(fake.executedStatements).toEqual([]);
-    // Tracker still recorded (via raw-query INSERT).
+    // Tracker recorded — through sql-runner too: raw-query was never called.
     expect(fake.tracker.get("075.sql")).toBe(sha256(normalizeSqlForHash(body)));
+    expect(fake.rawQueryCalls()).toBe(0);
+    expect(fake.sqlRunnerReads.every((c) => c.token === "runner-secret")).toBe(true);
   });
 
   it("without sqlRunnerToken, still uses the per-statement raw-query path (back-compat)", async () => {
@@ -172,6 +194,8 @@ describe("reconcileMigrations", () => {
     (fake.client.postRaw as ReturnType<typeof vi.fn>).mockImplementation(
       async (path: string, b: unknown, headers?: Record<string, string>) => {
         if (path === "/sql-runner/execute") {
+          // Probe / tracker reads succeed; only the migration file itself fails.
+          if ((b as { wrap?: unknown }).wrap !== false) return { success: true, rows: [] };
           fake.sqlRunnerCalls.push({
             sql: (b as { sql?: string }).sql ?? "",
             wrap: (b as { wrap?: unknown }).wrap,
@@ -193,6 +217,7 @@ describe("reconcileMigrations", () => {
     });
 
     expect(results).toHaveLength(1);
+    expect(results[0]!.label).toBe("migrations/076.sql");
     expect(results[0]!.action).toBe("failed");
     expect(results[0]!.reason).toMatch(/boom in the migration/);
     expect(fake.tracker.has("076.sql")).toBe(false);
@@ -252,7 +277,7 @@ describe("reconcileMigrations", () => {
     expect(fake.tracker.has("004.sql")).toBe(false);
   });
 
-  it("skips cleanly when /raw-query/execute is not deployed on the target", async () => {
+  it("FAILS (never skips) when raw-query is gone and no sql-runner token is set", async () => {
     const dir = await writeMigrations({ "005.sql": "SELECT 1;" });
     const fake = makeMockClient({ probeAvailable: false });
 
@@ -263,8 +288,49 @@ describe("reconcileMigrations", () => {
     });
 
     expect(results).toEqual([
-      { kind: "migrations", label: "migrations", action: "skipped", reason: expect.stringContaining("not available") },
+      { kind: "migrations", label: "migrations", action: "failed", reason: expect.stringContaining("SQL_RUNNER_") },
     ]);
+  });
+
+  it("with a token, runs entirely on sql-runner when raw-query is not installed", async () => {
+    const body = "CREATE TABLE IF NOT EXISTS t (id int);";
+    const dir = await writeMigrations({ "001.sql": body, "002.sql": "SELECT 2;" });
+    const fake = makeMockClient({
+      probeAvailable: false,
+      preSeed: new Map([["002.sql", sha256(normalizeSqlForHash("SELECT 2;"))]]),
+    });
+
+    const results = await reconcileMigrations({
+      migrationsDir: dir,
+      client: fake.client,
+      opts: { dryRun: false },
+      sqlRunnerToken: "runner-secret",
+    });
+
+    expect(results).toEqual([
+      { kind: "migrations", label: "migrations/001.sql", action: "created" },
+      { kind: "migrations", label: "migrations/002.sql", action: "unchanged" },
+    ]);
+    expect(fake.sqlRunnerCalls).toEqual([{ sql: body, wrap: false, token: "runner-secret" }]);
+    expect(fake.tracker.has("001.sql")).toBe(true);
+    expect(fake.rawQueryCalls()).toBe(0);
+  });
+
+  it("with a token but sql-runner not deployed, fails with a sql-runner hint", async () => {
+    const dir = await writeMigrations({ "001.sql": "SELECT 1;" });
+    const fake = makeMockClient({ runnerAvailable: false });
+
+    const results = await reconcileMigrations({
+      migrationsDir: dir,
+      client: fake.client,
+      opts: { dryRun: true },
+      sqlRunnerToken: "runner-secret",
+    });
+
+    expect(results).toEqual([
+      { kind: "migrations", label: "migrations", action: "failed", reason: expect.stringContaining("sql-runner unavailable") },
+    ]);
+    expect(fake.rawQueryCalls()).toBe(0);
   });
 
   it("dry-run reports NEW as created (would apply) without executing", async () => {
