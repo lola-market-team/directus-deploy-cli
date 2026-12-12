@@ -184,12 +184,18 @@ interface ExecuteOptions {
   dryRun: boolean;
   strict?: boolean; // verify mode — any created/updated/extra is a failure
   prune?: boolean;  // seeds only (#36): delete server extras where meta.delete=true
+  pruneAll?: boolean; // seeds only: allow that prune to touch 2+ collections
 }
 
 async function execute(mode: ExecuteOptions, flags: CommonFlags): Promise<number> {
   const common = readCommon(flags);
   const client = createDirectusClient({ baseUrl: common.url, token: common.token });
-  const opts: ApplyOptions = { dryRun: mode.dryRun, onlyCollections: common.onlyCollections, prune: mode.prune };
+  const opts: ApplyOptions = {
+    dryRun: mode.dryRun,
+    onlyCollections: common.onlyCollections,
+    prune: mode.prune || mode.pruneAll,
+    pruneAll: mode.pruneAll,
+  };
   const report = await run({
     target: common.target,
     paths: {
@@ -217,9 +223,11 @@ async function execute(mode: ExecuteOptions, flags: CommonFlags): Promise<number
     // `skipped` is intentional (adopted-but-unregistered raw-SQL columns,
     // register-manifest collections) — never treated as drift.
     const extras = report.counts.extra ?? 0;
-    if (report.counts.created > 0 || report.counts.updated > 0 || extras > 0) {
+    // `deleted` in a dry run = a seed meta.remove row that still exists.
+    const deletes = report.counts.deleted ?? 0;
+    if (report.counts.created > 0 || report.counts.updated > 0 || extras > 0 || deletes > 0) {
       process.stderr.write(
-        `verify: drift detected (${report.counts.created} would-create, ${report.counts.updated} would-update, ${extras} server-extra)\n`,
+        `verify: drift detected (${report.counts.created} would-create, ${report.counts.updated} would-update, ${deletes} would-delete, ${extras} server-extra)\n`,
       );
       return 1;
     }
@@ -417,11 +425,12 @@ attachCommon(program.command("apply"))
   )
   .option(
     "--prune",
-    "seeds: DELETE server rows absent from the seed for collections with meta.delete=true (#36)",
+    "seeds: DELETE server rows absent from the seed for collections with meta.delete=true (#36); refused when that touches 2+ collections (use --only-collections or --prune-all)",
   )
+  .option("--prune-all", "seeds: --prune across every meta.delete collection at once")
   .action(async (_, cmd) => {
-    const flags = cmd.optsWithGlobals() as CommonFlags & { verify?: boolean; prune?: boolean };
-    const applyExit = await execute({ dryRun: false, prune: flags.prune }, flags);
+    const flags = cmd.optsWithGlobals() as CommonFlags & { verify?: boolean; prune?: boolean; pruneAll?: boolean };
+    const applyExit = await execute({ dryRun: false, prune: flags.prune, pruneAll: flags.pruneAll }, flags);
     if (applyExit !== 0) process.exit(applyExit);
     // commander's --no-<flag> sets `verify: false`; default (`verify` absent
     // or true) means run the post-apply verify.

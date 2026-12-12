@@ -95,9 +95,23 @@ Data tables managed as code: `directus_config/seed/<collection>.json` files in t
 directus-deploy seeds pull categories \
   --fields id,parent_id,code,title,status --insert-order 50   # bootstrap/refresh from a live env
 directus-deploy apply --entities seeds                        # converge an env
-directus-deploy apply --entities seeds --prune                # also DELETE server rows absent from
-                                                              # seeds with meta.delete=true
+directus-deploy apply --entities seeds --prune \
+  --only-collections home_briefing_templates                  # also DELETE server rows absent from that
+                                                              # seed (meta.delete=true); one table only
+directus-deploy apply --entities seeds --prune-all            # the same over every meta.delete table
 ```
+
+**Deleting seed rows.** Prefer `meta.remove` in the seed file: the rows that must not exist, named by the match key
+(`pk`, or every `match_on` field). `apply` deletes them without any flag, so the deletion travels with the PR through
+every env; `plan` shows a still-present one as `deleted`, `verify` fails on it, an entry that is also in `data` fails,
+and `meta.referenced_by` still refuses to orphan user data. Drop the entries once every env has run them.
+
+```json
+{ "collection": "home_briefing_templates", "meta": { "remove": [{ "id": 12 }, { "id": 13 }] }, "data": [ … ] }
+```
+
+`--prune` is for cleanups: seeds honour `--only-collections`, and a prune that would delete in two or more collections
+is refused (exit 1, nothing deleted) unless you pass `--prune-all`.
 
 `seeds pull` preserves an existing file's `meta`, derives the field list from the file on re-pulls, orders parents before children (self-referencing FKs survive fresh-env inserts), and hard-errors on duplicate PKs. Server rows absent from a seed are reported: aggregated and informational for `meta.delete: false` collections, per-row `EXTRA` (verify fails) for `meta.delete: true` — `apply --prune` deletes those, children-first.
 
