@@ -50,4 +50,8 @@ export interface ApplyOptions {
   // Seeds only (#36): DELETE server rows absent from the seed, for
   // collections whose seed sets meta.delete=true. Off by default.
   prune?: boolean;
+  // Seeds only: let --prune delete in more than one collection at once. Without
+  // it a prune that would touch extras in 2+ collections is refused (narrow it
+  // with --only-collections) — a one-table cleanup must not sweep every table.
+  pruneAll?: boolean;
 }
