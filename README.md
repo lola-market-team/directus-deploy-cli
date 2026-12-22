@@ -173,6 +173,20 @@ they reported `skipped` and the run stayed green with nothing applied).
 `plan`, `apply`, `diff`, `overview`, `migrations status` and `migrations adopt`
 all pick the token up.
 
+### SQL timeout (since 0.32.0)
+
+`sql-runner` calls (migration files, register writes, FK checks) have their own
+client timeout: **15 minutes** by default. Every other request keeps 30 s. Set it
+with `--sql-timeout <ms>` (on `plan`/`apply`/`verify`) or
+`DIRECTUS_DEPLOY_SQL_TIMEOUT_MS`; the flag wins. It must be a positive integer.
+
+A client-side timeout does not stop Postgres: the file may still run and commit,
+but the tracker row is not written. `apply` then reports `request timed out after
+N ms … Postgres may still be running this file` (and exits non-zero) instead of a
+plain failure. Before applying again, check the target DB with
+`pg_stat_activity` (running queries) and `pg_stat_progress_create_index`
+(index builds).
+
 ## On-disk layout
 
 Compatible with the `directus-sync`-style tree:

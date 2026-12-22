@@ -18,6 +18,13 @@ export interface DirectusHttpConfig {
   // call, silently, which is what made `overview` look hung (#39).
   // 0 disables. Default MAX_ELAPSED_MS.
   maxElapsedMs?: number;
+  // Per-attempt deadline for /sql-runner/ calls (migration files, register
+  // writes, FK checks). A migration can legitimately run for minutes (an HNSW
+  // index build took ~3 min), and aborting on our side leaves Postgres
+  // running the file with the tracker unrecorded (#2966). Default
+  // resolveSqlTimeoutMs(): --sql-timeout, else DIRECTUS_DEPLOY_SQL_TIMEOUT_MS,
+  // else SQL_TIMEOUT_MS.
+  sqlTimeoutMs?: number;
 }
 
 export interface DirectusError extends Error {
@@ -43,6 +50,31 @@ const MAX_RETRIES = 6;
 // elapsed ceiling — not the retry count — is what actually bounds it.
 export const REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_ELAPSED_MS = 120_000;
+// sql-runner calls run whole migration files: 15 min by default (#2966).
+export const SQL_TIMEOUT_MS = 15 * 60_000;
+export const SQL_TIMEOUT_ENV = "DIRECTUS_DEPLOY_SQL_TIMEOUT_MS";
+
+/** Parse a --sql-timeout / env value: a positive integer of milliseconds. */
+export function parseSqlTimeoutMs(raw: string, source = "--sql-timeout"): number {
+  const t = String(raw).trim();
+  if (!/^\d+$/.test(t) || !Number.isSafeInteger(Number(t)) || Number(t) <= 0) {
+    throw new Error(`${source}: expected a positive integer number of milliseconds, got "${raw}"`);
+  }
+  return Number(t);
+}
+
+let sqlTimeoutOverride: number | undefined;
+/** Set by the CLI from --sql-timeout; wins over the env var. */
+export function setSqlTimeoutOverride(ms: number | undefined): void {
+  sqlTimeoutOverride = ms;
+}
+
+export function resolveSqlTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  if (sqlTimeoutOverride !== undefined) return sqlTimeoutOverride;
+  const e = env[SQL_TIMEOUT_ENV];
+  if (e !== undefined && e.trim() !== "") return parseSqlTimeoutMs(e, SQL_TIMEOUT_ENV);
+  return SQL_TIMEOUT_MS;
+}
 
 export interface TimeoutError extends Error {
   timeout: true;
@@ -70,7 +102,8 @@ async function sleep(ms: number): Promise<void> {
 export function createDirectusClient(cfg: DirectusHttpConfig): DirectusClient {
   const base = cfg.baseUrl.replace(/\/+$/, "");
   const fetchImpl = cfg.fetch ?? globalThis.fetch;
-  const timeoutMs = cfg.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const defaultTimeoutMs = cfg.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const sqlTimeoutMs = cfg.sqlTimeoutMs ?? resolveSqlTimeoutMs();
   const maxElapsedMs = cfg.maxElapsedMs ?? MAX_ELAPSED_MS;
   const headers: HeadersInit = {
     Authorization: `Bearer ${cfg.token}`,
@@ -93,6 +126,7 @@ export function createDirectusClient(cfg: DirectusHttpConfig): DirectusClient {
   async function fetchWithRetry(
     url: string,
     init?: RequestInit,
+    timeoutMs: number = defaultTimeoutMs,
   ): Promise<Response> {
     let lastErr: unknown = undefined;
     const startedAt = Date.now();
@@ -176,7 +210,7 @@ export function createDirectusClient(cfg: DirectusHttpConfig): DirectusClient {
         method: "POST",
         headers: extraHeaders ? { ...headers, ...extraHeaders } : headers,
         body: JSON.stringify(body ?? {}),
-      });
+      }, path.startsWith("/sql-runner/") ? sqlTimeoutMs : defaultTimeoutMs);
       if (!r.ok) throw toErr(r.url, r.status, await r.text());
       return await readJson(r);
     },
