@@ -4,6 +4,7 @@ import { join, extname } from "node:path";
 import type { ApplyOptions, DirectusClient, EntityResult } from "../types.js";
 import { splitSql } from "../sql.js";
 import { execSql, noSqlEndpointReason } from "../sql-endpoint.js";
+import { isTimeoutError } from "../http.js";
 
 // Migration reconciler with a content-hash tracker table.
 //
@@ -99,6 +100,18 @@ async function sqlRunnerExec(
     // A non-2xx (e.g. 400 rolled-back, 403 bad token) surfaces here with the
     // server's body in the message — hand it back rather than throwing, so one
     // bad file fails just its own row like the raw-query path does.
+    if (isTimeoutError(e)) {
+      const ms = (e as Error).message.match(/timeout after (\d+)ms/)?.[1] ?? "?";
+      return {
+        ok: false,
+        error:
+          `request timed out after ${ms}ms (client side). Postgres may still be running this file and may still commit it; ` +
+          `the tracker row was NOT recorded. Before applying again, check on the target DB: ` +
+          `SELECT pid, state, now() - query_start AS running, left(query, 80) FROM pg_stat_activity WHERE state <> 'idle' ORDER BY query_start; ` +
+          `and for index builds SELECT * FROM pg_stat_progress_create_index. ` +
+          `Raise the limit with --sql-timeout <ms> or DIRECTUS_DEPLOY_SQL_TIMEOUT_MS.`,
+      };
+    }
     return { ok: false, error: (e as Error).message };
   }
 }

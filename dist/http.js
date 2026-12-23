@@ -14,6 +14,30 @@ const MAX_RETRIES = 6;
 // elapsed ceiling — not the retry count — is what actually bounds it.
 export const REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_ELAPSED_MS = 120_000;
+// sql-runner calls run whole migration files: 15 min by default (#2966).
+export const SQL_TIMEOUT_MS = 15 * 60_000;
+export const SQL_TIMEOUT_ENV = "DIRECTUS_DEPLOY_SQL_TIMEOUT_MS";
+/** Parse a --sql-timeout / env value: a positive integer of milliseconds. */
+export function parseSqlTimeoutMs(raw, source = "--sql-timeout") {
+    const t = String(raw).trim();
+    if (!/^\d+$/.test(t) || !Number.isSafeInteger(Number(t)) || Number(t) <= 0) {
+        throw new Error(`${source}: expected a positive integer number of milliseconds, got "${raw}"`);
+    }
+    return Number(t);
+}
+let sqlTimeoutOverride;
+/** Set by the CLI from --sql-timeout; wins over the env var. */
+export function setSqlTimeoutOverride(ms) {
+    sqlTimeoutOverride = ms;
+}
+export function resolveSqlTimeoutMs(env = process.env) {
+    if (sqlTimeoutOverride !== undefined)
+        return sqlTimeoutOverride;
+    const e = env[SQL_TIMEOUT_ENV];
+    if (e !== undefined && e.trim() !== "")
+        return parseSqlTimeoutMs(e, SQL_TIMEOUT_ENV);
+    return SQL_TIMEOUT_MS;
+}
 export function isTimeoutError(e) {
     return Boolean(e) && e.timeout === true;
 }
@@ -32,7 +56,8 @@ async function sleep(ms) {
 export function createDirectusClient(cfg) {
     const base = cfg.baseUrl.replace(/\/+$/, "");
     const fetchImpl = cfg.fetch ?? globalThis.fetch;
-    const timeoutMs = cfg.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const defaultTimeoutMs = cfg.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const sqlTimeoutMs = cfg.sqlTimeoutMs ?? resolveSqlTimeoutMs();
     const maxElapsedMs = cfg.maxElapsedMs ?? MAX_ELAPSED_MS;
     const headers = {
         Authorization: `Bearer ${cfg.token}`,
@@ -53,7 +78,7 @@ export function createDirectusClient(cfg) {
             throw toErr(r.url, r.status, text);
         }
     }
-    async function fetchWithRetry(url, init) {
+    async function fetchWithRetry(url, init, timeoutMs = defaultTimeoutMs) {
         let lastErr = undefined;
         const startedAt = Date.now();
         const outOfTime = () => maxElapsedMs > 0 && Date.now() - startedAt >= maxElapsedMs;
@@ -150,7 +175,7 @@ export function createDirectusClient(cfg) {
                 method: "POST",
                 headers: extraHeaders ? { ...headers, ...extraHeaders } : headers,
                 body: JSON.stringify(body ?? {}),
-            });
+            }, path.startsWith("/sql-runner/") ? sqlTimeoutMs : defaultTimeoutMs);
             if (!r.ok)
                 throw toErr(r.url, r.status, await r.text());
             return await readJson(r);

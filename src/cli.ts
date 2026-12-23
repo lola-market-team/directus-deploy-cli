@@ -4,7 +4,7 @@ import { Command } from "commander";
 import { readFileSync, existsSync } from "node:fs";
 import { run } from "./runner.js";
 import { formatHuman, formatJson } from "./report.js";
-import { createDirectusClient } from "./http.js";
+import { createDirectusClient, parseSqlTimeoutMs, setSqlTimeoutOverride, SQL_TIMEOUT_ENV } from "./http.js";
 import type { ApplyOptions } from "./types.js";
 
 // Auto-load .env from cwd so `npx directus-deploy diff --target test` works
@@ -407,6 +407,11 @@ function attachCommon(cmd: Command): Command {
     .option(
       "--no-include-extensions",
       "skip extensions/*/migrations/*.sql (root only)",
+    )
+    .option(
+      "--sql-timeout <ms>",
+      `client timeout for sql-runner calls (migration files), default 900000 = 15 min; other calls keep 30 s (env: ${SQL_TIMEOUT_ENV})`,
+      (v: string) => parseSqlTimeoutMs(v),
     )
     .option("--json", "emit JSON report instead of human-readable");
 }
@@ -1433,6 +1438,11 @@ extensionsGroup
     }
     process.exit(anyFailed ? 1 : 0);
   });
+
+program.hook("preAction", (_this, actionCmd) => {
+  const v = actionCmd.opts().sqlTimeout;
+  if (typeof v === "number") setSqlTimeoutOverride(v);
+});
 
 program.parseAsync(process.argv).catch((e) => {
   process.stderr.write(`directus-deploy: ${(e as Error).message}\n`);

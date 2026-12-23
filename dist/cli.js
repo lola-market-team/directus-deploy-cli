@@ -4,7 +4,7 @@ import { Command } from "commander";
 import { readFileSync, existsSync } from "node:fs";
 import { run } from "./runner.js";
 import { formatHuman, formatJson } from "./report.js";
-import { createDirectusClient } from "./http.js";
+import { createDirectusClient, parseSqlTimeoutMs, setSqlTimeoutOverride, SQL_TIMEOUT_ENV } from "./http.js";
 // Auto-load .env from cwd so `npx directus-deploy diff --target test` works
 // without asking every user to remember `set -a; source .env; set +a`.
 // Never overrides existing process.env — shell always wins.
@@ -300,6 +300,7 @@ function attachCommon(cmd) {
         .option("--extensions-dir <path>", "root scanned for <name>/migrations/*.sql when --include-extensions", "./extensions")
         .option("--include-extensions", "also scan extensions/*/migrations/*.sql (tracker keys: ext/<name>/<file>)", true)
         .option("--no-include-extensions", "skip extensions/*/migrations/*.sql (root only)")
+        .option("--sql-timeout <ms>", `client timeout for sql-runner calls (migration files), default 900000 = 15 min; other calls keep 30 s (env: ${SQL_TIMEOUT_ENV})`, (v) => parseSqlTimeoutMs(v))
         .option("--json", "emit JSON report instead of human-readable");
 }
 attachCommon(program.command("plan"))
@@ -1062,6 +1063,11 @@ extensionsGroup
         }
     }
     process.exit(anyFailed ? 1 : 0);
+});
+program.hook("preAction", (_this, actionCmd) => {
+    const v = actionCmd.opts().sqlTimeout;
+    if (typeof v === "number")
+        setSqlTimeoutOverride(v);
 });
 program.parseAsync(process.argv).catch((e) => {
     process.stderr.write(`directus-deploy: ${e.message}\n`);
