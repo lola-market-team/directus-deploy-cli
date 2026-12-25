@@ -180,13 +180,6 @@ the statement, only the first (comment-only) piece was checked, and a migration
 could change nothing while its tracker row was written
 (lola-market-backend#3236). Prefer the token: sql-runner gets the file as written.
 
-Without a token every statement goes to raw-query **with its comments stripped**,
-and a statement counts as applied only if every piece raw-query split it into
-succeeded (since 0.32.1). Before, a `;` inside a `--` comment made raw-query cut
-the statement, only the first (comment-only) piece was checked, and a migration
-could change nothing while its tracker row was written
-(lola-market-backend#3236). Prefer the token: sql-runner gets the file as written.
-
 ### SQL timeout (since 0.32.0)
 
 `sql-runner` calls (migration files, register writes, FK checks) have their own
