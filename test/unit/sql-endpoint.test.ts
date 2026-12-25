@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { execSql } from "../../src/sql-endpoint.js";
+import { execSql, foldRawQueryPieces } from "../../src/sql-endpoint.js";
 import type { DirectusClient } from "../../src/types.js";
 
 function client(postRaw: DirectusClient["postRaw"]): DirectusClient {
@@ -41,5 +41,33 @@ describe("execSql", () => {
       throw httpErr(403, JSON.stringify({ success: false, error: "invalid or missing sql-runner token" }));
     });
     await expect(execSql(client(postRaw), "SELECT 1", "bad")).rejects.toThrow(/403/);
+  });
+
+  // lola-market-backend#3236: raw-query re-splits at ';' in comments and answers one result per piece.
+  it("raw-query: sends the statement without comments", async () => {
+    const postRaw = vi.fn(async () => ({ success: true, results: [{ success: true, data: [] }] }));
+    await execSql(client(postRaw), "-- codes stay; the seed moves\nUPDATE t SET a = 'x; -- y' WHERE b ~ '^[0-9]+$'; /* c; d */");
+    expect(postRaw).toHaveBeenCalledWith("/raw-query/execute", { query: "UPDATE t SET a = 'x; -- y' WHERE b ~ '^[0-9]+$';" });
+  });
+
+  it("raw-query: a failed later piece fails the statement", async () => {
+    const postRaw = vi.fn(async () => ({
+      success: true,
+      results: [{ success: true, data: [] }, { success: false, error: 'syntax error at or near "the"' }],
+    }));
+    const r = await execSql(client(postRaw), "UPDATE t SET a = 1");
+    expect(r.results).toHaveLength(1);
+    expect(r.results?.[0]).toMatchObject({ success: false, error: 'syntax error at or near "the"' });
+  });
+
+  it("raw-query: all pieces ok keeps the rows of the piece that has them", () => {
+    const r = foldRawQueryPieces({ success: true, results: [{ success: true, data: [] }, { success: true, data: [{ n: 1 }] }] });
+    expect(r.results).toEqual([{ success: true, data: [{ n: 1 }] }]);
+  });
+
+  it("sql-runner path is unchanged: comments go through as written", async () => {
+    const postRaw = vi.fn(async () => ({ success: true, rows: [] }));
+    await execSql(client(postRaw), "-- a; b\nSELECT 1", "tok");
+    expect(postRaw).toHaveBeenCalledWith("/sql-runner/execute", { sql: "-- a; b\nSELECT 1" }, { "x-sql-runner-token": "tok" });
   });
 });

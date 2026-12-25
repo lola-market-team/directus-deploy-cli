@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitSql } from "../../src/sql.js";
+import { splitSql, stripSqlComments } from "../../src/sql.js";
 
 describe("splitSql", () => {
   it("splits simple statements on ;", () => {
@@ -53,3 +53,18 @@ describe("splitSql", () => {
     expect(splitSql(";;;")).toEqual([";", ";", ";"]);
   });
 });
+
+describe("stripSqlComments", () => {
+  it("drops -- and /* */ comments with ';' in them", () => {
+    expect(stripSqlComments("-- a; b\nSELECT 1 /* c; d */ ;")).toBe("SELECT 1   ;");
+  });
+  it("keeps strings and dollar blocks that look like comments", () => {
+    const sql = "SELECT '-- not; a comment', $$ /* keep; */ $$, 'it''s'";
+    expect(stripSqlComments(sql)).toBe(sql);
+  });
+  it("the #3056 migration header leaves only the statement", () => {
+    const sql = "-- Mapping by code (codes and ids stay; the seed only gives these a new parent):\n--   22 -> 3\n\nWITH map AS (SELECT 1) UPDATE t SET a = 1 WHERE b ~ '^[0-9]+$';";
+    expect(stripSqlComments(sql)).toBe("WITH map AS (SELECT 1) UPDATE t SET a = 1 WHERE b ~ '^[0-9]+$';");
+  });
+});
+

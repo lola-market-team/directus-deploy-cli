@@ -107,3 +107,58 @@ export function splitSql(input: string): string[] {
   push();
   return out;
 }
+
+// Remove `--` and `/* */` comments, keeping 'strings' and $tag$ blocks intact.
+// For the raw-query fallback (#3236, lola-market-backend): its server-side
+// splitter cuts at every ';', comments included, so a statement sent with a
+// comment like "-- a; b" arrived as a comment-only piece plus a broken one.
+export function stripSqlComments(input: string): string {
+  let out = "";
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    const c = input[i]!;
+    const c2 = input[i + 1] ?? "";
+    if (c === "-" && c2 === "-") {
+      while (i < n && input[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && c2 === "*") {
+      const end = input.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      out += " ";
+      continue;
+    }
+    if (c === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (input[j] === "'") {
+          if (input[j + 1] === "'") { j += 2; continue; }
+          break;
+        }
+        j += 1;
+      }
+      out += input.slice(i, Math.min(j + 1, n));
+      i = j + 1;
+      continue;
+    }
+    if (c === "$") {
+      const tagEnd = input.indexOf("$", i + 1);
+      if (tagEnd !== -1) {
+        const tag = input.slice(i + 1, tagEnd);
+        if (/^[A-Za-z0-9_]*$/.test(tag)) {
+          const closer = `$${tag}$`;
+          const closeAt = input.indexOf(closer, tagEnd + 1);
+          if (closeAt !== -1) {
+            out += input.slice(i, closeAt + closer.length);
+            i = closeAt + closer.length;
+            continue;
+          }
+        }
+      }
+    }
+    out += c;
+    i += 1;
+  }
+  return out.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim() !== "").join("\n").trim();
+}
