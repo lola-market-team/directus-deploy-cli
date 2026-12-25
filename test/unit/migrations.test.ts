@@ -277,6 +277,33 @@ describe("reconcileMigrations", () => {
     expect(fake.tracker.has("004.sql")).toBe(false);
   });
 
+  // lola-market-backend#3236: raw-query cuts a statement at a ';' in a comment and answers one result
+  // per piece. A failed later piece used to be ignored (only results[0] was read) and the tracker row
+  // was written for a migration that changed nothing.
+  it("raw-query: a failed later piece fails the file and writes no tracker row", async () => {
+    const body = "-- codes stay; the seed moves them\nUPDATE x SET a = 1;";
+    const dir = await writeMigrations({ "006.sql": body });
+    const fake = makeMockClient();
+    const base = (fake.client.postRaw as ReturnType<typeof vi.fn>).getMockImplementation()!;
+    const sent: string[] = [];
+    (fake.client.postRaw as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, b: unknown, h?: Record<string, string>) => {
+      const q = (b as { query?: string })?.query ?? "";
+      if (path === "/raw-query/execute" && q.includes("UPDATE x")) {
+        sent.push(q);
+        // What the old server answered for the commented statement: comment piece ok, the rest broken.
+        return { success: true, results: [{ success: true, data: [] }, { success: false, error: 'syntax error at or near "the"' }] };
+      }
+      return base(path, b, h);
+    });
+
+    const results = await reconcileMigrations({ migrationsDir: dir, client: fake.client, opts: { dryRun: false } });
+
+    expect(results[0]!.action).toBe("failed");
+    expect(results[0]!.reason).toContain("syntax error");
+    expect(fake.tracker.has("006.sql")).toBe(false);
+    expect(sent).toEqual(["UPDATE x SET a = 1;"]); // sent without the comment
+  });
+
   it("FAILS (never skips) when raw-query is gone and no sql-runner token is set", async () => {
     const dir = await writeMigrations({ "005.sql": "SELECT 1;" });
     const fake = makeMockClient({ probeAvailable: false });

@@ -1,6 +1,14 @@
+import { stripSqlComments } from "./sql.js";
 export async function execSql(client, sql, sqlRunnerToken) {
     if (!sqlRunnerToken) {
-        return (await client.postRaw("/raw-query/execute", { query: sql }));
+        // raw-query re-splits at every ';' (comments included) and answers one
+        // result per piece. Send the statement without comments, and fold the
+        // pieces into one result: a single failed piece fails the statement.
+        // Reading only results[0] let a migration do nothing and still be marked
+        // applied (lola-market-backend#3236).
+        const query = stripSqlComments(sql) || sql;
+        const r = (await client.postRaw("/raw-query/execute", { query }));
+        return foldRawQueryPieces(r);
     }
     try {
         const r = (await client.postRaw("/sql-runner/execute", { sql }, { "x-sql-runner-token": sqlRunnerToken }));
@@ -33,5 +41,15 @@ export function noSqlEndpointReason(sqlRunnerToken, detail) {
         ? `sql-runner unavailable on this target${why} — check that the sql-runner extension is deployed and the runner token matches`
         : `no SQL endpoint: /raw-query/execute is not installed and no sql-runner token is set${why} — ` +
             `set SQL_RUNNER_<TARGET>_TOKEN (or SQL_RUNNER_TOKEN) to use sql-runner`;
+}
+// One result for one statement, whatever number of pieces raw-query cut it into.
+export function foldRawQueryPieces(r) {
+    if (!r || typeof r !== "object" || !Array.isArray(r.results) || r.results.length <= 1)
+        return r;
+    const failed = r.results.find((p) => !p?.success);
+    if (failed)
+        return { ...r, results: [{ ...failed, success: false, error: failed.error ?? "statement failed" }] };
+    const withData = [...r.results].reverse().find((p) => Array.isArray(p.data) && p.data.length > 0);
+    return { ...r, results: [withData ?? r.results[r.results.length - 1]] };
 }
 //# sourceMappingURL=sql-endpoint.js.map
