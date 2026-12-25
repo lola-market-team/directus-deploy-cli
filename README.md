@@ -173,15 +173,6 @@ they reported `skipped` and the run stayed green with nothing applied).
 `plan`, `apply`, `diff`, `overview`, `migrations status` and `migrations adopt`
 all pick the token up.
 
-### raw-query fallback (fixed in 0.32.1)
-
-`/raw-query/execute` splits every call again at each `;`, comments included, and
-answers one result per piece. Since 0.32.1 each statement goes there **without its
-comments**, and a statement only counts as done when **every** piece succeeded.
-Before, only the first piece was read: a migration with `-- a; b` above its
-statement could do nothing and still get its tracker row
-(lola-market-backend#3236). sql-runner is unaffected (it takes the file whole).
-
 Without a token every statement goes to raw-query **with its comments stripped**,
 and a statement counts as applied only if every piece raw-query split it into
 succeeded (since 0.32.1). Before, a `;` inside a `--` comment made raw-query cut
