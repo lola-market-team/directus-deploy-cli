@@ -130,6 +130,55 @@ async function summarizeOrphans(client, collection, field, fkTable, fkColumn, sq
         return null;
     }
 }
+// Run the repair ALTER TABLE ADD CONSTRAINT for one relation. On failure the
+// reason carries the orphan count when that is the cause (#22).
+async function addFkConstraint(input, collection, field, schema) {
+    try {
+        const sql = buildAddConstraintSql({ collection, field, schema });
+        const r = (await execSql(input.client, sql, input.sqlRunnerToken));
+        const inner = r?.results?.[0];
+        if (!r?.success || !inner?.success) {
+            const baseReason = inner?.error ?? "SQL endpoint rejected ALTER TABLE";
+            const orphanNote = await summarizeOrphans(input.client, collection, field, String(schema.foreign_key_table), String(schema.foreign_key_column ?? "id"), input.sqlRunnerToken);
+            return { ok: false, reason: `${baseReason}${orphanNote ?? ""}` };
+        }
+        return { ok: true };
+    }
+    catch (e) {
+        return { ok: false, reason: e.message };
+    }
+}
+// lola-market-backend#3415: a Directus write to /relations can drop the
+// column's FK and answer 200. Directus 11's RelationsService.updateOne runs
+// `table.dropForeign(...)`, then assigns `existingRelation.schema.constraint_name`
+// on the cached SchemaOverview, then `table.foreign(...)`. With
+// CACHE_SCHEMA_FREEZE_ENABLED=true that schema is frozen, the assignment throws
+// inside knex's (async) alterTable callback, the rejection goes unhandled, and
+// knex runs only the DROP. The directus_relations row is still written in the
+// same transaction, so the API reports success with `schema: null` and the
+// FK is gone until the next apply's drift check re-adds it. The typical hit is
+// a migration that adds a column with its FK by raw SQL plus a snapshot
+// relation: the relation exists schema-only, the reconciler PATCHes its meta,
+// and Directus drops the FK the migration just made.
+//
+// So after every POST/PATCH of a relation whose snapshot declares an FK, read
+// information_schema again and re-add the FK when it is missing. Only when the
+// up-front FK read worked (a SQL endpoint answers); otherwise the #19 warning
+// already said FK checks are off.
+async function ensureFkAfterWrite(input, collection, field, desiredSchema, fkChecksAvailable) {
+    if (!fkChecksAvailable || !desiredSchema?.foreign_key_table)
+        return {};
+    const fks = await loadFkConstraints(input.client, [collection], input.sqlRunnerToken);
+    if (fks === null)
+        return {};
+    if (fks.get(collection)?.get(field))
+        return {};
+    const added = await addFkConstraint(input, collection, field, desiredSchema);
+    if (!added.ok) {
+        return { failed: `FK constraint missing in Postgres after the Directus write — ALTER TABLE ADD CONSTRAINT failed: ${added.reason}` };
+    }
+    return { note: "FK constraint missing in Postgres after the Directus write — re-added via ALTER TABLE ADD CONSTRAINT" };
+}
 export async function reconcileRelations(input) {
     const results = [];
     const rejectedNonPublic = [];
@@ -232,52 +281,39 @@ export async function reconcileRelations(input) {
                         results.push({ kind: "relations", label, action: "failed", reason: e.message });
                         continue;
                     }
+                    const after = await ensureFkAfterWrite(input, collection, field, desiredSchema, pgFks !== null);
+                    if (after.failed) {
+                        results.push({ kind: "relations", label, action: "failed", reason: after.failed });
+                        continue;
+                    }
+                    if (after.note) {
+                        results.push({ kind: "relations", label, action: "created", reason: after.note });
+                        continue;
+                    }
                 }
                 results.push({ kind: "relations", label, action: "created" });
             }
             else if (fkDriftMismatch) {
                 results.push({ kind: "relations", label, action: "failed", reason: fkDriftMismatch });
             }
-            else if (fkDrift) {
-                if (!input.opts.dryRun) {
-                    try {
-                        const sql = buildAddConstraintSql({
-                            collection,
-                            field,
-                            schema: desiredSchema,
-                        });
-                        const r = (await execSql(input.client, sql, input.sqlRunnerToken));
-                        const inner = r?.results?.[0];
-                        if (!r?.success || !inner?.success) {
-                            const baseReason = inner?.error ?? "SQL endpoint rejected ALTER TABLE";
-                            // #22: orphans are the common cause of ADD CONSTRAINT failing
-                            // ("violates foreign key constraint" without a count). Try to
-                            // enrich the failure with a specific number.
-                            const orphanNote = await summarizeOrphans(input.client, collection, field, String(desiredSchema.foreign_key_table), String(desiredSchema.foreign_key_column ?? "id"), input.sqlRunnerToken);
-                            results.push({
-                                kind: "relations",
-                                label,
-                                action: "failed",
-                                reason: `${baseReason}${orphanNote ?? ""}`,
-                            });
+            else {
+                // FK repair first, then the meta diff in the same run: a relation that
+                // is both schema-drifted and meta-drifted (e.g. a schema-only relation
+                // whose FK was dropped) is fixed by one apply, not two (#3415).
+                const reasons = [];
+                if (fkDrift) {
+                    if (!input.opts.dryRun) {
+                        const added = await addFkConstraint(input, collection, field, desiredSchema);
+                        if (!added.ok) {
+                            results.push({ kind: "relations", label, action: "failed", reason: added.reason });
                             continue;
                         }
                     }
-                    catch (e) {
-                        results.push({ kind: "relations", label, action: "failed", reason: e.message });
-                        continue;
-                    }
+                    reasons.push("FK constraint missing in Postgres — recreated via ALTER TABLE ADD CONSTRAINT");
                 }
-                results.push({
-                    kind: "relations",
-                    label,
-                    action: "updated",
-                    reason: "FK constraint missing in Postgres — recreated via ALTER TABLE ADD CONSTRAINT",
-                });
-            }
-            else {
                 const dp = diffSubset(desiredMeta, existingMeta);
                 if (dp) {
+                    reasons.push(`meta.${formatDiffPath(dp)}`);
                     if (!input.opts.dryRun) {
                         try {
                             // Adopt-schema-only-FK case: when existing.meta is null (relation
@@ -295,13 +331,17 @@ export async function reconcileRelations(input) {
                             results.push({ kind: "relations", label, action: "failed", reason: e.message });
                             continue;
                         }
+                        const after = await ensureFkAfterWrite(input, collection, field, desiredSchema, pgFks !== null);
+                        if (after.failed) {
+                            results.push({ kind: "relations", label, action: "failed", reason: after.failed });
+                            continue;
+                        }
+                        if (after.note)
+                            reasons.push(after.note);
                     }
-                    results.push({
-                        kind: "relations",
-                        label,
-                        action: "updated",
-                        reason: `meta.${formatDiffPath(dp)}`,
-                    });
+                }
+                if (reasons.length > 0) {
+                    results.push({ kind: "relations", label, action: "updated", reason: reasons.join("; ") });
                 }
                 else {
                     results.push({ kind: "relations", label, action: "unchanged" });
