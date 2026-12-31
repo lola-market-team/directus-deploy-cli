@@ -180,6 +180,21 @@ the statement, only the first (comment-only) piece was checked, and a migration
 could change nothing while its tracker row was written
 (lola-market-backend#3236). Prefer the token: sql-runner gets the file as written.
 
+### Relations keep their FK after a Directus write (since 0.32.2)
+
+After every `POST`/`PATCH /relations` for a relation whose snapshot declares a
+foreign key, the relations reconciler reads `information_schema` again and
+re-adds the FK with `ALTER TABLE … ADD CONSTRAINT` when it is gone (reason:
+"FK constraint missing in Postgres after the Directus write — re-added"). Directus
+11 with `CACHE_SCHEMA_FREEZE_ENABLED=true` drops a relation's FK on
+`PATCH /relations` and still answers 200: `RelationsService.updateOne` assigns to
+the frozen cached schema between `dropForeign` and `foreign`, so only the DROP
+runs. A migration that adds a column with its FK plus a snapshot relation hit it
+on every env with that setting: the first apply lost the FK and only a second
+apply restored it (lola-market-backend#3415). A relation that is FK-drifted and
+meta-drifted is now fixed in one apply too. Needs a SQL endpoint, like the other
+FK checks.
+
 ### SQL timeout (since 0.32.0)
 
 `sql-runner` calls (migration files, register writes, FK checks) have their own
